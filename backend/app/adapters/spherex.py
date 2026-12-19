@@ -13,6 +13,8 @@ import logging
 import os
 import re
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -29,6 +31,15 @@ from astropy.utils.data import conf as astropy_data_conf
 astropy_data_conf.remote_timeout = 180
 
 logger = logging.getLogger(__name__)
+_cache_locks: dict[Path, threading.RLock] = {}
+_cache_locks_guard = threading.Lock()
+
+
+def cache_lock(path: Path) -> threading.RLock:
+    """Share one lock for each local artifact across adapter instances."""
+    key = path.resolve()
+    with _cache_locks_guard:
+        return _cache_locks.setdefault(key, threading.RLock())
 
 
 class SpherexAdapterError(RuntimeError):
@@ -72,20 +83,25 @@ def _curl_download(url: str, path: Path, *, timeout: float = 30.0) -> None:
         "--noproxy",
         "*",
         "--http1.1",
+        "--connect-timeout",
+        "15",
         "--max-time",
         str(max(1, int(timeout))),
         "--retry",
         "0",
-        "--retry-delay",
-        "3",
-        "-o",
-        str(tmp),
-        url,
     ]
-    proc = subprocess.run(cmd, capture_output=True, check=False, timeout=timeout + 5)
+    resume = tmp.exists() and tmp.stat().st_size > 0
+    args = cmd + (["-C", "-"] if resume else []) + ["-o", str(tmp), url]
+    proc = subprocess.run(args, capture_output=True, check=False, timeout=timeout + 5)
+    if proc.returncode == 33 and resume:
+        # Some IBE responses do not support Range. Restart only in that case.
+        tmp.unlink(missing_ok=True)
+        proc = subprocess.run(cmd + ["-o", str(tmp), url], capture_output=True,
+                              check=False, timeout=timeout + 5)
     if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 1000:
         err = (proc.stderr or b"").decode("utf-8", errors="replace")[:300]
-        if tmp.exists():
+        # Curl timeouts retain partial data so the next attempt can resume.
+        if tmp.exists() and proc.returncode != 28:
             tmp.unlink(missing_ok=True)
         raise SpherexAdapterError(f"curl download failed for {url}: {err}")
     tmp.replace(path)
@@ -218,12 +234,9 @@ def build_cutout_url(access_url: str, ra: float, dec: float, size_deg: float) ->
 
 def summarize_flags(flags: np.ndarray) -> dict[str, int]:
     """Count pixels with each named flag bit set."""
-    arr = np.asarray(flags)
-    out: dict[str, int] = {}
-    for name, bit in FLAG_BITS.items():
-        mask = (arr.astype(np.uint64) & (1 << bit)) != 0
-        out[name] = int(np.count_nonzero(mask))
-    out["any_flagged"] = int(np.count_nonzero(arr != 0))
+    arr = np.asarray(flags, dtype=np.uint64)
+    out = {name: int(np.count_nonzero(arr & (1 << bit))) for name, bit in FLAG_BITS.items()}
+    out["any_flagged"] = int(np.count_nonzero(arr))
     out["total_pixels"] = int(arr.size)
     return out
 
@@ -389,11 +402,11 @@ ORDER BY p.time_bounds_lower
         band_set = set(bandpasses)
         out: list[SpherexObservation] = []
         seen_urls: set[str] = set()
-        import time
-
+        failed_collections = 0
+        last_failure: Exception | None = None
         from ..cache import cache_root, read_json, write_json
 
-        for collection in collections:
+        def rows_for_collection(collection: str):
             params = {
                 "COLLECTION": collection,
                 "POS": f"circle {ra} {dec} {radius_deg}",
@@ -417,58 +430,64 @@ ORDER BY p.time_bounds_lower
                 except Exception as exc:
                     logger.warning("SIA cache read failed: %s", exc)
             if not rows:
-                for attempt in range(1, 2):
-                    try:
-                        text = _curl_get_bytes(
-                            sia_url, timeout=self.timeout
-                        ).decode("utf-8", errors="replace")
-                        if text.lstrip().startswith("<"):
-                            raise SpherexAdapterError(
-                                f"SIA returned HTML/error for {collection}: {text[:200]}"
-                            )
-                        rows = self._parse_csv(text)
-                        last_err = None
-                        try:
-                            write_json(cache_path, rows)
-                        except Exception as wexc:
-                            logger.warning("SIA cache write failed: %s", wexc)
-                        break
-                    except (SpherexAdapterError, ValueError, OSError) as exc:
-                        last_err = exc
-                        logger.warning(
-                            "SIA %s attempt %s failed: %s", collection, attempt, exc
+                try:
+                    text = _curl_get_bytes(
+                        sia_url, timeout=self.timeout
+                    ).decode("utf-8", errors="replace")
+                    if text.lstrip().startswith("<"):
+                        raise SpherexAdapterError(
+                            f"SIA returned HTML/error for {collection}: {text[:200]}"
                         )
-                        time.sleep(0)
-            if last_err is not None and not rows:
-                logger.warning("Skipping SIA collection %s after retries: %s", collection, last_err)
-                continue
-            for row in rows:
-                bandpass = row.get("energy_bandpassname", "")
-                if band_set and bandpass not in band_set:
+                    rows = self._parse_csv(text)
+                    try:
+                        write_json(cache_path, rows)
+                    except Exception as wexc:
+                        logger.warning("SIA cache write failed: %s", wexc)
+                except (SpherexAdapterError, ValueError, OSError) as exc:
+                    last_err = exc
+                    logger.warning("SIA %s request failed: %s", collection, exc)
+            return collection, rows, last_err
+
+        # Two independent queries at once cut cold discovery latency while
+        # avoiding four concurrent, potentially large CSV responses.
+        with ThreadPoolExecutor(max_workers=min(2, len(collections) or 1)) as pool:
+            results = pool.map(rows_for_collection, collections)
+            for collection, rows, last_err in results:
+                if last_err is not None and not rows:
+                    failed_collections += 1
+                    last_failure = last_err
+                    logger.warning("Skipping SIA collection %s: %s", collection, last_err)
                     continue
-                access = row["access_url"].strip().strip('"')
-                if "/ibe/data/" not in access:
-                    # Only IBE URLs support the verified cutout query string.
-                    continue
-                if access in seen_urls:
-                    continue
-                seen_urls.add(access)
-                mjd = float(row.get("t_min") or 0.0)
-                scale = row.get("s_pixel_scale")
-                out.append(
-                    SpherexObservation(
-                        obs_id=row.get("obs_id", Path(access).stem),
-                        bandpass=bandpass,
-                        detector=_detector_from_bandpass(bandpass),
-                        mjd=mjd,
-                        access_url=access,
-                        cutout_url=build_cutout_url(access, ra, dec, size),
-                        collection=row.get("obs_collection") or collection,
-                        time_iso=_mjd_to_iso(mjd),
-                        s_pixel_scale_arcsec=float(scale) if scale else PIXEL_SCALE_ARCSEC,
-                        source="live",
+                for row in rows:
+                    bandpass = row.get("energy_bandpassname", "")
+                    if band_set and bandpass not in band_set:
+                        continue
+                    access = row["access_url"].strip().strip('"')
+                    if "/ibe/data/" not in access:
+                        continue
+                    if access in seen_urls:
+                        continue
+                    seen_urls.add(access)
+                    mjd = float(row.get("t_min") or 0.0)
+                    scale = row.get("s_pixel_scale")
+                    out.append(
+                        SpherexObservation(
+                            obs_id=row.get("obs_id", Path(access).stem),
+                            bandpass=bandpass,
+                            detector=_detector_from_bandpass(bandpass),
+                            mjd=mjd,
+                            access_url=access,
+                            cutout_url=build_cutout_url(access, ra, dec, size),
+                            collection=row.get("obs_collection") or collection,
+                            time_iso=_mjd_to_iso(mjd),
+                            s_pixel_scale_arcsec=float(scale) if scale else PIXEL_SCALE_ARCSEC,
+                            source="live",
+                        )
                     )
-                )
+        if not out and failed_collections:
+            raise SpherexAdapterError(
+                "Could not verify archive coverage because one or more IRSA requests failed."
+            ) from last_failure
         out.sort(key=lambda o: (o.mjd, o.detector))
         return out
 
@@ -486,6 +505,7 @@ ORDER BY p.time_bounds_lower
         target_ra: float | None = None,
         target_dec: float | None = None,
         allow_cutout_fallback: bool = True,
+        include_auxiliary: bool = True,
     ) -> SpherexCutout:
         """Download (or cache-hit) the FULL detector IMAGE MEF and parse extensions.
 
@@ -496,30 +516,33 @@ ORDER BY p.time_bounds_lower
         """
         url = self.full_frame_url(observation)
         path = self._full_frame_cache_path(url)
-        if force or not path.exists():
-            try:
-                self._download(url, path)
-            except SpherexAdapterError:
-                if not allow_cutout_fallback:
-                    raise
-                logger.warning(
-                    "full-frame download failed for %s; falling back to cutout",
-                    observation.obs_id,
-                )
-                return self.fetch_cutout(
-                    observation,
-                    force=force,
-                    subtract_zodi=subtract_zodi,
-                    center_ra=target_ra,
-                    center_dec=target_dec,
-                    size_deg=0.5,
-                )
+        with cache_lock(path):
+            if force or not path.exists():
+                try:
+                    # Detector MEFs can take minutes over a slow connection.
+                    self._download(url, path, timeout=max(self.timeout, 600.0))
+                except SpherexAdapterError:
+                    if not allow_cutout_fallback:
+                        raise
+                    logger.warning(
+                        "full-frame download failed for %s; falling back to cutout",
+                        observation.obs_id,
+                    )
+                    return self.fetch_cutout(
+                        observation,
+                        force=force,
+                        subtract_zodi=subtract_zodi,
+                        center_ra=target_ra,
+                        center_dec=target_dec,
+                        size_deg=0.5,
+                    )
         return self.parse_cutout_fits(
             path,
             observation,
             subtract_zodi=subtract_zodi,
             target_ra=target_ra,
             target_dec=target_dec,
+            include_auxiliary=include_auxiliary,
         )
 
     def _full_frame_cache_path(self, url: str) -> Path:
@@ -550,10 +573,52 @@ ORDER BY p.time_bounds_lower
             base = observation.access_url.split("?")[0]
             url = build_cutout_url(base, center_ra, center_dec, size)
         path = self._cache_path(url)
-        if force or not path.exists():
-            self._download(url, path)
+        with cache_lock(path):
+            if force or not path.exists():
+                self._download(url, path)
 
         return self.parse_cutout_fits(path, observation, subtract_zodi=subtract_zodi)
+
+    def crop_cached_detector(
+        self,
+        observation: SpherexObservation,
+        *,
+        center_ra: float,
+        center_dec: float,
+        size_deg: float,
+    ) -> SpherexCutout | None:
+        """Cut the requested sky region from an already downloaded detector."""
+        from dataclasses import replace
+
+        from astropy import units as u
+        from astropy.coordinates import SkyCoord
+        from astropy.nddata import Cutout2D
+
+        path = self._full_frame_cache_path(self.full_frame_url(observation))
+        if not path.is_file():
+            return None
+        detector = self.parse_cutout_fits(
+            path, observation, target_ra=center_ra, target_dec=center_dec,
+            include_auxiliary=False,
+        )
+        crop = Cutout2D(
+            detector.image,
+            SkyCoord(ra=center_ra * u.deg, dec=center_dec * u.deg),
+            size_deg * u.deg,
+            wcs=detector.wcs,
+            mode="trim",
+            copy=True,
+        )
+        flags = detector.flags[crop.slices_original].copy()
+        return replace(
+            detector,
+            image=crop.data,
+            flags=flags,
+            wcs=crop.wcs,
+            flag_summary=summarize_flags(flags),
+            variance=None,
+            zodi=None,
+        )
 
     def parse_cutout_fits(
         self,
@@ -563,6 +628,7 @@ ORDER BY p.time_bounds_lower
         subtract_zodi: bool = False,
         target_ra: float | None = None,
         target_dec: float | None = None,
+        include_auxiliary: bool = True,
     ) -> SpherexCutout:
         path = Path(path)
         with fits.open(path) as hdul:
@@ -574,11 +640,17 @@ ORDER BY p.time_bounds_lower
 
             image = np.asarray(image_hdu.data, dtype=np.float64)
             flags = np.asarray(flags_hdu.data)
-            variance = np.asarray(var_hdu.data, dtype=np.float64) if var_hdu is not None else None
-            zodi = np.asarray(zodi_hdu.data, dtype=np.float64) if zodi_hdu is not None else None
+            variance = None
+            if include_auxiliary and var_hdu is not None:
+                variance = np.asarray(var_hdu.data, dtype=np.float64)
+            zodi = None
+            if (include_auxiliary or subtract_zodi) and zodi_hdu is not None:
+                zodi = np.asarray(zodi_hdu.data, dtype=np.float64)
 
             if subtract_zodi and zodi is not None:
                 image = image - zodi
+                if not include_auxiliary:
+                    zodi = None
 
             spatial_wcs = WCS(image_hdu.header)
 
@@ -644,7 +716,7 @@ ORDER BY p.time_bounds_lower
                 central_wavelength_um=wave_um,
                 bandwidth_um=bw_um,
                 header_meta=meta,
-                flag_summary=summarize_flags(flags),
+                flag_summary=summarize_flags(flags) if include_auxiliary else {},
                 fits_path=path,
                 source=observation.source,
             )
@@ -707,12 +779,14 @@ ORDER BY p.time_bounds_lower
         stem = Path(url.split("?")[0]).stem
         return self.cache_dir / "cutouts" / f"{stem}_{digest}.fits"
 
-    def _download(self, url: str, path: Path, retries: int = 1) -> None:
+    def _download(
+        self, url: str, path: Path, retries: int = 1, *, timeout: float | None = None
+    ) -> None:
         last_err: Exception | None = None
         for attempt in range(1, retries + 1):
             try:
                 logger.info("Downloading cutout (attempt %s/%s) %s", attempt, retries, url)
-                _curl_download(url, path, timeout=self.timeout)
+                _curl_download(url, path, timeout=self.timeout if timeout is None else timeout)
                 return
             except (SpherexAdapterError, OSError) as exc:
                 last_err = exc

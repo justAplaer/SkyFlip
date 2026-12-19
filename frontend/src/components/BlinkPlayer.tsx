@@ -167,7 +167,7 @@ export function BlinkPlayer({
     if (next >= 0) { setPlaying(false); setIndex(next); }
   }, [timeJump, frames]);
   const [hz, setHz] = useState(DEFAULT_HZ);
-  const [images, setImages] = useState<HTMLImageElement[]>([]);
+  const [images, setImages] = useState<(HTMLImageElement | null)[]>([]);
   const [floatFrames, setFloatFrames] = useState<
     { data: Float32Array; flags: Int16Array | null; w: number; h: number }[]
   >([]);
@@ -189,7 +189,7 @@ export function BlinkPlayer({
   const nativeSize = useMemo(() => {
     const ff = floatFrames.find((f) => f.w > 0);
     if (ff) return { width: ff.w, height: ff.h };
-    const img = images.find((i) => i.naturalWidth > 0);
+    const img = images.find((image) => image !== null);
     if (img) return { width: img.naturalWidth, height: img.naturalHeight };
     return { width: 29, height: 29 };
   }, [floatFrames, images]);
@@ -299,6 +299,8 @@ export function BlinkPlayer({
   const [assetsReady, setAssetsReady] = useState(false);
   const framesSig = useMemo(() => framesSignature(frames), [frames]);
   const framesSigRef = useRef("");
+  const assetsSig = JSON.stringify(frames.map((f) => [f.epoch_id, f.image_url, f.float_bin, f.flags_bin]));
+  const [pendingImages, setPendingImages] = useState(true);
   const floatCacheRef = useRef<
     { data: Float32Array; flags: Int16Array | null; w: number; h: number }[]
   >([]);
@@ -316,30 +318,54 @@ export function BlinkPlayer({
   }, [framesSig, frames.length, initialIndex]);
 
   useEffect(() => {
-    let cancelled = false;
-    const sigAtStart = framesSig;
+    const controller = new AbortController();
+    const { signal } = controller;
+    floatCacheRef.current = [];
+    setFloatFrames([]);
+    setSharedScale(null);
+    setImages([]);
+    setPlaying(false);
+    setAssetsReady(false);
+    setPendingImages(true);
     (async () => {
-      setAssetsReady(false);
       const emptyFloat = {
         data: new Float32Array(0),
         flags: null as Int16Array | null,
         w: 0,
         h: 0,
       };
-      // 1) Decode all PNGs in parallel — enough to enable Play.
+      // Paint each decoded preview independently, then enable uninterrupted playback.
       const imgs = await Promise.all(
-        frames.map(async (f) => {
+        frames.map(async (f, frameIndex) => {
           const img = new Image();
           img.crossOrigin = "anonymous";
-          img.src = apiUrl(f.image_url);
-          await img.decode().catch(() => undefined);
-          return img;
+          if (frameIndex === initialIndex) img.fetchPriority = "high";
+          const cancel = () => img.removeAttribute("src");
+          signal.addEventListener("abort", cancel, { once: true });
+          const timeout = window.setTimeout(cancel, 15_000);
+          try {
+            img.src = apiUrl(f.image_url);
+            await img.decode();
+            if (signal.aborted || !img.naturalWidth) return null;
+            setImages((current) => {
+              const next = current.slice();
+              next[frameIndex] = img;
+              return next;
+            });
+            return img;
+          } catch {
+            return null;
+          } finally {
+            window.clearTimeout(timeout);
+            signal.removeEventListener("abort", cancel);
+          }
         }),
       );
-      if (cancelled || sigAtStart !== framesSigRef.current) return;
-      setImages(imgs);
-      setAssetsReady(imgs.length === frames.length && frames.length > 0);
-      if (!reducedMotion && frames.length > 1) setPlaying(true);
+      if (signal.aborted) return;
+      setPendingImages(false);
+      const canBlink = imgs.filter(Boolean).length >= 2;
+      setAssetsReady(canBlink);
+      if (!reducedMotion && canBlink) setPlaying(true);
 
       // 2) Float bins in parallel (optional stretch); never block Play.
       const floats = await Promise.all(
@@ -347,16 +373,21 @@ export function BlinkPlayer({
           if (!f.float_bin || !f.float_shape) return emptyFloat;
           try {
             const [h, w] = f.float_shape;
-            const buf = await fetch(apiUrl(f.float_bin), {
-              signal: AbortSignal.timeout(8_000),
-            }).then((r) => r.arrayBuffer());
-            const data = new Float32Array(buf);
+            const response = await fetch(apiUrl(f.float_bin), {
+              signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+            });
+            if (!response.ok) return emptyFloat;
+            const data = new Float32Array(await response.arrayBuffer());
+            if (data.length !== w * h) return emptyFloat;
             let flags: Int16Array | null = null;
             if (f.flags_bin) {
-              const fb = await fetch(apiUrl(f.flags_bin), {
-                signal: AbortSignal.timeout(8_000),
-              }).then((r) => r.arrayBuffer());
-              flags = new Int16Array(fb);
+              const response = await fetch(apiUrl(f.flags_bin), {
+                signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+              });
+              if (response.ok) {
+                const values = new Int16Array(await response.arrayBuffer());
+                if (values.length === w * h) flags = values;
+              }
             }
             return { data, flags, w, h };
           } catch {
@@ -364,7 +395,7 @@ export function BlinkPlayer({
           }
         }),
       );
-      if (cancelled || sigAtStart !== framesSigRef.current) return;
+      if (signal.aborted) return;
       floatCacheRef.current = floats;
       setFloatFrames(floats);
       const all = floats.flatMap((f) => (f.data.length ? [f.data] : []));
@@ -379,11 +410,11 @@ export function BlinkPlayer({
       } else setSharedScale(null);
     })();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-    // Intentionally keyed by framesSig — not frames array identity / clip toggles.
+    // Refresh when actual image assets change, even for the same epoch IDs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [framesSig, reducedMotion]);
+  }, [assetsSig, reducedMotion]);
 
   // Recompute shared stretch when clip percentiles change (keep loaded floats).
   useEffect(() => {
@@ -411,10 +442,16 @@ export function BlinkPlayer({
     if (!playing || frames.length < 2 || !assetsReady) return;
     const rate = Math.min(Math.max(hz, 0.2), MAX_HZ);
     const id = window.setInterval(() => {
-      setIndex((i) => (i + 1) % frames.length);
+      setIndex((current) => {
+        for (let offset = 1; offset < frames.length; offset++) {
+          const next = (current + offset) % frames.length;
+          if (images[next]) return next;
+        }
+        return current;
+      });
     }, 1000 / rate);
     return () => window.clearInterval(id);
-  }, [playing, hz, frames.length, assetsReady]);
+  }, [playing, hz, frames.length, images, assetsReady]);
 
   // Space = temporary pan
   useEffect(() => {
@@ -1391,10 +1428,10 @@ export function BlinkPlayer({
           className="btn-blink"
           onClick={togglePlay}
           aria-pressed={playing}
-          aria-label={playing ? "Pause" : assetsReady ? "Play" : "Loading…"}
+          aria-label={playing ? "Pause" : assetsReady ? "Play" : undefined}
           disabled={!assetsReady || frames.length < 2}
         >
-          {playing ? "❚❚ Pause" : assetsReady ? "▶ Blink" : "Loading…"}
+          {playing ? "⏸ Pause" : assetsReady ? "▶ Blink" : pendingImages ? "Loading…" : "Blink unavailable"}
         </button>
         {frames.length > 1 && (
           <input
@@ -1615,7 +1652,8 @@ export function BlinkPlayer({
           ? ` · λ ${Number(frames[index]!.central_wavelength_um).toFixed(3)} µm`
           : ""}
         {expanded ? ` · FOV ${fov.w.toFixed(1)}×${fov.h.toFixed(1)}″` : ""}
-        {!assetsReady ? " · preloading all epochs…" : ""}
+        {pendingImages && " · Loading images…"}
+        {!pendingImages && !images[index] && !floatFrames[index]?.data.length && " · Image unavailable"}
       </p>
       <p className="hint" data-testid="cursor-readout">
         {cursorReadout}

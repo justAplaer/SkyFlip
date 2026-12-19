@@ -89,9 +89,8 @@ export const api = {
     if (p.median_subtract) q.set("median_subtract", "true");
     if (p.subtract_zodi) q.set("subtract_zodi", "true");
     if (p.view_mode) q.set("view_mode", p.view_mode);
-    // Full-frame MEF is slow cold. Preset target_crop can fall back to demo fast.
-    const timeout =
-      p.view_mode === "full_frame" ? 90_000 : p.target ? 12_000 : 45_000;
+    // Cached previews can play while a cold backend prepares live data.
+    const timeout = p.view_mode === "full_frame" ? 90_000 : 45_000;
     return getJson<CutoutsResponse>(`/api/cutouts?${q}`, timeout);
   },
   diff: (p: { ra: number; dec: number; fov: number; a: string; b: string; bandpass?: string }) => {

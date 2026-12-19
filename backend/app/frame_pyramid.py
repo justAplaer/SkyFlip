@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import mmap
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,17 +81,17 @@ def block_mean_downsample(image: np.ndarray, factor: int) -> np.ndarray:
         return np.asarray(image, dtype=np.float32)
     if factor < 1 or (factor & (factor - 1)) != 0:
         raise ValueError(f"factor must be power of 2 >= 1, got {factor}")
-    arr = np.asarray(image, dtype=np.float64)
+    arr = np.asarray(image)
     ny, nx = arr.shape
     out_y = ny // factor
     out_x = nx // factor
     if out_y < 1 or out_x < 1:
         # Degenerate: mean of whatever remains
-        return np.asarray([[np.nanmean(arr)]], dtype=np.float32)
+        return np.asarray([[np.nanmean(arr, dtype=np.float64)]], dtype=np.float32)
     trimmed = arr[: out_y * factor, : out_x * factor]
     reshaped = trimmed.reshape(out_y, factor, out_x, factor)
     with np.errstate(all="ignore"):
-        out = np.nanmean(reshaped, axis=(1, 3))
+        out = np.nanmean(reshaped, axis=(1, 3), dtype=np.float64)
     return out.astype(np.float32)
 
 
@@ -112,7 +113,7 @@ def block_or_downsample(flags: np.ndarray, factor: int) -> np.ndarray:
         for ix in range(factor):
             if iy == 0 and ix == 0:
                 continue
-            out = np.bitwise_or(out, reshaped[:, iy, :, ix])
+            np.bitwise_or(out, reshaped[:, iy, :, ix], out=out)
     return out
 
 
@@ -128,15 +129,13 @@ def robust_stats(image: np.ndarray) -> dict[str, float]:
             "z1": float("nan"),
             "z2": float("nan"),
         }
-    p01, p50, p995 = np.percentile(finite, [1.0, 50.0, 99.5])
-    # IRAF-like soft zscale: ~0.25–99.75 with mid bias; enough for display defaults.
-    z1, z2 = np.percentile(finite, [0.5, 99.5])
+    z1, p01, p50, p995 = np.percentile(finite, [0.5, 1.0, 50.0, 99.5], overwrite_input=True)
     return {
         "p01": float(p01),
         "p50": float(p50),
         "p995": float(p995),
         "z1": float(z1),
-        "z2": float(z2),
+        "z2": float(p995),
     }
 
 
@@ -236,9 +235,9 @@ def write_pyramid(
         # Persist level array once for fast tile slicing (memory-map friendly).
         img_path = level_dir / "image.f32"
         fl_path = level_dir / "flags.i32"
-        img_l.astype(np.float32).tofile(img_path)
+        img_l.astype(np.float32, copy=False).tofile(img_path)
         # Store flags as int32 (IRSA FLAGS can be large bitfields).
-        fl_l.astype(np.int32).tofile(fl_path)
+        fl_l.astype(np.int32, copy=False).tofile(fl_path)
         (level_dir / "shape.json").write_text(
             json.dumps({"ny": ly, "nx": lx, "nty": nty, "ntx": ntx}),
             encoding="utf-8",
@@ -269,12 +268,7 @@ def read_image_tile(
 ) -> bytes:
     """Return little-endian float32 tile bytes (NaN preserved)."""
     root = pyramid_dir(cache_root, obs_id, detector, subtract_zodi=subtract_zodi)
-    level_dir = root / f"L{level}"
-    shape = json.loads((level_dir / "shape.json").read_text(encoding="utf-8"))
-    ny, nx = int(shape["ny"]), int(shape["nx"])
-    arr = np.fromfile(level_dir / "image.f32", dtype=np.float32).reshape(ny, nx)
-    tile = extract_tile(arr, ty, tx)
-    return tile.astype("<f4").tobytes()
+    return _read_tile(root / f"L{level}", "image.f32", np.dtype("f4"), ty, tx)
 
 
 def read_flags_tile(
@@ -289,12 +283,22 @@ def read_flags_tile(
 ) -> bytes:
     """Return little-endian int32 flag tile bytes."""
     root = pyramid_dir(cache_root, obs_id, detector, subtract_zodi=subtract_zodi)
-    level_dir = root / f"L{level}"
+    return _read_tile(root / f"L{level}", "flags.i32", np.dtype("i4"), ty, tx)
+
+
+def _read_tile(level_dir: Path, filename: str, dtype: np.dtype, ty: int, tx: int) -> bytes:
     shape = json.loads((level_dir / "shape.json").read_text(encoding="utf-8"))
     ny, nx = int(shape["ny"]), int(shape["nx"])
-    arr = np.fromfile(level_dir / "flags.i32", dtype=np.int32).reshape(ny, nx)
-    tile = extract_tile(arr, ty, tx)
-    return tile.astype("<i4").tobytes()
+    rows, cols = tile_slice(ny, nx, ty, tx)
+    with (level_dir / filename).open("rb") as stream:
+        with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            if len(mapped) != ny * nx * dtype.itemsize:
+                raise ValueError(f"Invalid {filename} length for pyramid level {level_dir.name}")
+            image = np.ndarray((ny, nx), dtype=dtype, buffer=mapped)
+            try:
+                return image[rows, cols].astype(dtype.newbyteorder("<"), copy=False).tobytes()
+            finally:
+                del image
 
 
 def pyramid_ready(cache_root: Path, obs_id: str, detector: int, *, subtract_zodi: bool) -> bool:

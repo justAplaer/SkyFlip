@@ -315,6 +315,24 @@ def _ensure_frame_pyramid(
     target_ra: float | None = None,
     target_dec: float | None = None,
 ) -> dict[str, Any]:
+    key = frame_pyramid.pyramid_dir(
+        cache_root(), observation.obs_id, observation.detector,
+        subtract_zodi=subtract_zodi,
+    )
+    with spherex.cache_lock(key):
+        return _build_frame_pyramid(
+            observation, subtract_zodi=subtract_zodi,
+            target_ra=target_ra, target_dec=target_dec,
+        )
+
+
+def _build_frame_pyramid(
+    observation: spherex.SpherexObservation,
+    *,
+    subtract_zodi: bool,
+    target_ra: float | None = None,
+    target_dec: float | None = None,
+) -> dict[str, Any]:
     """Download full MEF once, build tile pyramid, return meta dict."""
     root = cache_root()
     if frame_pyramid.pyramid_ready(
@@ -336,6 +354,7 @@ def _ensure_frame_pyramid(
         target_ra=target_ra,
         target_dec=target_dec,
         allow_cutout_fallback=False,
+        include_auxiliary=False,
     )
     ny, nx = cut.image.shape
     if not frame_pyramid.is_full_detector_shape(ny, nx):

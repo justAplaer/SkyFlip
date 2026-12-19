@@ -66,9 +66,13 @@ Keep both terminals open while using SkyFlip. To stop the application, press `Ct
 
 ### Using the image viewer
 
-Below the image, use the **View** menu to choose **Full image** or **Cutout**. Click **Request new batch of 10** to retrieve a new batch. The counter shows how many images have finished processing.
+Above the image, use **Image type** to choose **Full frame** or **Target crop**, then click **Load 10 more images**. The counter shows archive search and download progress. The first available image opens while the server works on the rest.
 
 Full images require access to the live archive. If the archive is unavailable, the application will show an error or identify a cached cutout when one is available.
+
+### Observation report history
+
+Use **Batch request history** beside Saved batches to review and reopen requested image batches. Use **Observation report history** beside Report an observation to review reports submitted from this browser, including reports queued while offline. The local backend stores batch records in `.cache/observations.sqlite3` and image files under `.cache`; keep that directory if you want to reopen the images. The browser keeps a batch index and full copies of reports in IndexedDB. Clearing browser site data removes those browser copies. SkyFlip does not currently have user accounts or cross-device report sync, so reports made before browser history was added cannot be identified as yours from the admin-only database.
 
 ### Troubleshooting
 

@@ -57,3 +57,35 @@ def test_archive_failure(client,monkeypatch):
     b=wait(client,{"ra":1,"dec":1,"idempotency_key":"batch-fail-1"})
     assert b["status"]=="failed" and b["error"]["kind"]=="external_data"
     assert client.get("/api/status").status_code==200
+
+
+def test_batch_prefers_cached_detector_crop(client, monkeypatch):
+    w = WCS(naxis=2)
+    w.wcs.crpix = [5, 5]
+    w.wcs.cdelt = [-.001, .001]
+    w.wcs.crval = [133.795, -7.245]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    cached = SimpleNamespace(
+        image=np.arange(100).reshape(10, 10), wcs=w, flag_summary={},
+        central_wavelength_um=1.0, header_meta={},
+    )
+    monkeypatch.setattr(SpherexAdapter, "crop_cached_detector", lambda *a, **k: cached)
+    def no_network(*a, **k):
+        pytest.fail("A cached detector must not trigger a cutout download")
+    monkeypatch.setattr(SpherexAdapter, "fetch_cutout", no_network)
+    result = wait(client, {"ra": 133.795, "dec": -7.245, "idempotency_key": "cached-crop"})
+    assert result["status"] == "ready"
+    assert len(result["data"]["frames"]) == 10
+    assert "10 cutouts were made from locally cached" in result["warnings"][0]
+
+
+def test_active_batch_can_be_rejoined(client, monkeypatch):
+    submissions = []
+    monkeypatch.setattr(batches.executor, "submit", lambda *args: submissions.append(args))
+    req = {"ra": 12, "dec": 30, "idempotency_key": "original-batch"}
+    first = client.post("/api/batches", json=req)
+    assert first.status_code == 202
+    reopened = client.post("/api/batches", json={**req, "idempotency_key": "second-client"})
+    assert reopened.status_code == 202
+    assert reopened.json()["batch_id"] == first.json()["batch_id"]
+    assert len(submissions) == 1

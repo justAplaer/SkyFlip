@@ -103,11 +103,15 @@ def create_batch(req: BatchRequest):
             if json.loads(previous[0]) != req.model_dump():
                 raise HTTPException(409, 'Idempotency key already belongs to another request.')
             return json.loads(previous[1])
+        same_field = conn.execute(
+            "SELECT result_json FROM image_batches WHERE field_key=? AND status IN ('queued','running')",
+            (field_key,),
+        ).fetchone()
+        if same_field:
+            return json.loads(same_field[0])
         active = conn.execute("SELECT COUNT(*) FROM image_batches WHERE status IN ('queued','running')").fetchone()[0]
         if active >= 4:
             raise HTTPException(429, 'Four batches are already queued. Wait for them to complete.')
-        if conn.execute("SELECT 1 FROM image_batches WHERE field_key=? AND status IN ('queued','running')", (field_key,)).fetchone():
-            raise HTTPException(409, 'A batch for this field and mode is already running.')
         offset = conn.execute("SELECT COALESCE(MAX(next_offset),0) FROM image_batches WHERE field_key=?", (field_key,)).fetchone()[0]
         result = dict(batch_id=str(uuid.uuid4()), created_at=utc_now_iso(), status='queued',
                       request=req.model_dump(), next_offset=offset, image_count=0, requested_count=10,
@@ -123,17 +127,19 @@ def create_batch(req: BatchRequest):
 def build_batch(batch_id: str):
     # Imports here keep image construction reusable without a circular app import.
     from . import main
-    from .adapters.spherex import SpherexAdapter
+    from .adapters.spherex import SpherexAdapter, SpherexAdapterError
     from .imaging import Frame, align_frames
     from .models import CutoutFrameMeta
     result = get_batch(batch_id)
     req = BatchRequest(**result['request'])
     result['status'] = 'running'
     save(result)
-    deadline = time.monotonic() + float(os.environ.get('SKYFLIP_BATCH_TIMEOUT', '300'))
+    default_timeout = '900' if req.view_mode == 'full_frame' else '300'
+    deadline = time.monotonic() + float(os.environ.get('SKYFLIP_BATCH_TIMEOUT', default_timeout))
     adapter = SpherexAdapter(timeout=float(os.environ.get('SKYFLIP_HTTP_TIMEOUT', '30')))
     frames = result['data']['frames']
     reference = None
+    cached_detector_crops = 0
     try:
         obs = adapter.find_observations(req.ra, req.dec, fov_deg=req.fov, bandpasses=(f'SPHEREx-D{req.detector}',), max_rows=10000)
         # Exclude previously saved observations even if upstream ordering changed.
@@ -143,10 +149,13 @@ def build_batch(batch_id: str):
         # A cursor is informational; identity exclusion protects against inserted archive rows.
         candidates = [o for o in obs if f'{o.obs_id}|{o.bandpass}|{o.mjd}' not in used]
         result['available_observations'] = len(candidates)
-        result['selected_observations'] = [o.to_dict() for o in candidates[:40]]
         save(result)
+        timed_out = False
         for o in candidates[:40]:
-            if len(frames) == 10 or time.monotonic() >= deadline:
+            if len(frames) == 10:
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
                 break
             result['next_offset'] += 1
             try:
@@ -160,9 +169,21 @@ def build_batch(batch_id: str):
                         bunit=meta.get('bunit', 'MJy/sr'), target_x_pix=meta.get('target_x_pix'),
                         target_y_pix=meta.get('target_y_pix'), central_wavelength_um=meta.get('central_wavelength_um'),
                         frame_meta_url=f'/api/frame/{o.obs_id}/{o.detector}/meta?subtract_zodi=false',
-                        stretch_hint=meta.get('stats', {})).model_dump(mode='json')
+                        stretch_hint=meta.get('stats', {})).model_dump_json()
                 else:
-                    cut = adapter.fetch_cutout(o, center_ra=req.ra, center_dec=req.dec, size_deg=req.fov)
+                    crop_options = dict(center_ra=req.ra, center_dec=req.dec, size_deg=req.fov)
+                    from_cached_detector = False
+                    cut = adapter.crop_cached_detector(o, **crop_options)
+                    if cut is not None:
+                        from_cached_detector = True
+                    else:
+                        try:
+                            cut = adapter.fetch_cutout(o, **crop_options)
+                        except SpherexAdapterError:
+                            cut = adapter.crop_cached_detector(o, **crop_options)
+                            if cut is None:
+                                raise
+                            from_cached_detector = True
                     if not np.isfinite(cut.image).any():
                         raise ValueError('No finite science pixels in this cutout.')
                     if reference is None:
@@ -172,13 +193,15 @@ def build_batch(batch_id: str):
                         raise ValueError('No overlap with the first batch image.')
                     png = main._store_png(img, f'batch_{batch_id}_{len(frames)}', 'asinh')
                     common['image_url'] = f'/api/png/{png}'
-                    common['source_url'] = o.cutout_url or o.access_url
+                    common['source_url'] = o.access_url if from_cached_detector else o.cutout_url or o.access_url
                     tx,ty = main._target_xy_from_wcs(reference.wcs, req.ra, req.dec)
                     frame = CutoutFrameMeta(**common, wcs=main._wcs_dict(reference.wcs),
                         array_shape=list(img.shape), target_x_pix=tx, target_y_pix=ty,
                         flag_summary=cut.flag_summary, central_wavelength_um=cut.central_wavelength_um,
-                        bunit=str(cut.header_meta.get('BUNIT') or 'MJy/sr')).model_dump(mode='json')
-                frames.append(frame)
+                        bunit=str(cut.header_meta.get('BUNIT') or 'MJy/sr')).model_dump_json()
+                frames.append(json.loads(frame))
+                if req.view_mode == 'target_crop' and from_cached_detector:
+                    cached_detector_crops += 1
                 result['image_count'] = len(frames)
             except Exception as exc:
                 log.warning('Batch %s skipped %s: %s',batch_id,o.obs_id,exc)
@@ -187,13 +210,27 @@ def build_batch(batch_id: str):
         frames.sort(key=lambda f: (f['mjd'],f['epoch_id']))
         result['status'] = 'ready' if len(frames)==10 else 'partial' if frames else 'failed'
         if len(frames) < 10:
-            result['warnings'].append(f'Preserved {len(frames)} of 10 requested images. Archive coverage, failed downloads, or the request time/40-candidate limit prevented a complete batch.')
+            if timed_out or time.monotonic() >= deadline:
+                reason = 'The batch time limit was reached.'
+            elif len(candidates) > 40:
+                reason = 'The 40-candidate search limit was reached.'
+            elif result['failures']:
+                reason = f"{len(result['failures'])} image download or processing attempts failed."
+            else:
+                reason = 'No unused archive observations remain for this field and detector.'
+            result['warnings'].append(
+                f'Preserved {len(frames)} of 10 requested images. {reason}'
+            )
         if not frames:
-            result['error'] = {'kind': 'external_data', 'message': 'No usable images retrieved. See failures and retry when the archive is available.'}
+            first_failure = next(iter(result['failures']), None)
+            details = first_failure['message'] if first_failure else 'No unused observations matched this field and detector.'
+            result['error'] = {'kind': 'external_data', 'message': f'No usable images retrieved. {details}'}
     except Exception as exc:
         log.exception('Batch %s failed',batch_id)
         result['status'] = 'partial' if frames else 'failed'
         result['error'] = {'kind':'external_data', 'message':str(exc)[:1000]}
+    if cached_detector_crops:
+        result['warnings'].append(f'{cached_detector_crops} cutouts were made from locally cached full detector images.')
     result['data']['note'] = '; '.join(result['warnings']) or 'Chronological archive images. Detector wavelengths can vary; blinking changes are candidates, not confirmed motion.'
     result['completed_at'] = utc_now_iso()
     save(result)

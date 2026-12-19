@@ -82,7 +82,8 @@ export async function removeQueued(id: string): Promise<void> {
 }
 
 export async function flushQueue(
-  send: (payload: unknown) => Promise<{ ok: boolean }>,
+  send: (payload: unknown) => Promise<{ ok: boolean; submission_id?: string; created_at?: string }>,
+  onSent?: (payload: unknown, receipt: { submission_id?: string; created_at?: string }) => Promise<void>,
 ): Promise<{ sent: number; failed: number }> {
   const items = await peekQueue();
   let sent = 0;
@@ -91,6 +92,7 @@ export async function flushQueue(
     try {
       const r = await send(item.payload);
       if (r.ok) {
+        if (onSent) await onSent(item.payload, r);
         await removeQueued(item.id);
         sent += 1;
       } else failed += 1;

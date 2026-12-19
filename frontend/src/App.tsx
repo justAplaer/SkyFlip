@@ -4,6 +4,7 @@ import { SpeedCard } from "./components/SpeedCard";
 import { clampYear, dateToDecimalYear, interpolateTrack } from "./lib/timeMachineMath";
 import type { TimeTrackResponse, MotionSpeedInfo } from "./types";
 import { listBatches, getBatch, newBatch, batchChoice, type BatchChoice } from "./lib/batches";
+import { saveBatchSnapshots } from "./lib/batchHistory";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AladinOverlay } from "./components/AladinOverlay";
 import { Banner } from "./components/Banner";
@@ -23,6 +24,7 @@ import { LimitsPanel } from "./components/LimitsPanel";
 import { MetadataPanel } from "./components/MetadataPanel";
 import { PixelInspectorPanel } from "./components/PixelInspectorPanel";
 import { ReportObservation } from "./components/ReportObservation";
+import { ObservationHistory } from "./components/ObservationHistory";
 import { ScoreboardPanel } from "./components/ScoreboardPanel";
 import { SearchBar, formatCoordBox } from "./components/SearchBar";
 import { ShareMenu } from "./components/ShareMenu";
@@ -37,6 +39,7 @@ import { frameWcs } from "./lib/frameWcs";
 import { snapToKnownTarget } from "./lib/nearTarget";
 import type { FrozenReportContext } from "./lib/observationTypes";
 import { flushQueue, peekQueue } from "./lib/observationQueue";
+import { saveReport } from "./lib/observationHistory";
 import { manifestCenterMatch } from "./lib/skyMatch";
 import { captionForTarget } from "./lib/targetCaptions";
 import { readUrlState, shareUrl, viewFromUrl, writeUrlState } from "./lib/urlState";
@@ -73,6 +76,14 @@ const FOCI: { id: Focus; label: string; title: string }[] = [
   { id: "report", label: "Report & export", title: "Report an observation, share and export" },
 ];
 type UiMode = "simple" | "expert";
+type FieldRequest = {
+  ra: number;
+  dec: number;
+  name?: string;
+  target?: string;
+  view_mode?: "full_frame" | "target_crop";
+  subtract_zodi?: boolean;
+};
 
 export default function App() {
   const initial = readUrlState();
@@ -98,11 +109,16 @@ export default function App() {
   const [welcome, setWelcome] = useState(true);
   const [batches, setBatches] = useState<BatchChoice[]>([]);
   const [batchProgress, setBatchProgress] = useState("");
+  const [batchBusy, setBatchBusy] = useState(false);
+  const batchWatch = useRef<AbortController | null>(null);
+  useEffect(() => () => batchWatch.current?.abort(), []);
   const [savedBatchError, setSavedBatchError] = useState("");
   const [selectedBatch, setSelectedBatch] = useState("");
   const [tourForce, setTourForce] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const openHelp = () => setHelpOpen(true);
+  const toolsPanel = useRef<HTMLElement>(null);
+  const viewerPanel = useRef<HTMLElement>(null);
   // "expert" = Scientist details on. URL ?mode= wins, else the remembered choice.
   const [uiMode, setUiMode] = useState<UiMode>(() =>
     initial.mode === "expert" || (initial.mode !== "simple" && readJsonPref(SCIENTIST_KEY, false))
@@ -114,8 +130,9 @@ export default function App() {
   const [checklistHidden, setChecklistHidden] = useState(() => readJsonPref(CHECKLIST_KEY, false));
   const [epochMoves, setEpochMoves] = useState(0);
   const [reportedOnce, setReportedOnce] = useState(false);
-  const [ra, setRa] = useState(initial.ra ?? WISE0855.ra);
-  const [dec, setDec] = useState(initial.dec ?? WISE0855.dec);
+  const initialTarget = TEST_TARGETS.find((target) => target.id === initial.target);
+  const [ra, setRa] = useState(initial.ra ?? initialTarget?.ra ?? WISE0855.ra);
+  const [dec, setDec] = useState(initial.dec ?? initialTarget?.dec ?? WISE0855.dec);
   const [fov, setFov] = useState(initial.fov ?? 0.2);
   /** Empty string = free-text / no preset (never reuse another target's cache). */
   const [targetId, setTargetId] = useState(initial.target ?? "wise0855");
@@ -142,10 +159,11 @@ export default function App() {
   /** Non-blanking load failure: keep prior frames; show reason + Retry. */
   const [loadBanner, setLoadBanner] = useState<{
     reason: string;
-    retry: { ra: number; dec: number; name?: string; target?: string };
+    retry: FieldRequest;
+    showingFallback?: boolean;
   } | null>(null);
   const [coordBox, setCoordBox] = useState(() =>
-    formatCoordBox(initial.ra ?? WISE0855.ra, initial.dec ?? WISE0855.dec),
+    formatCoordBox(ra, dec),
   );
   const [clickSky, setClickSky] = useState<{ ra: number; dec: number } | null>(null);
   const [stack, setStack] = useState<"none" | "detector" | "all_detectors">("none");
@@ -156,9 +174,9 @@ export default function App() {
   const [waveTol, setWaveTol] = useState<number | "">("");
   const [medianSub, setMedianSub] = useState(false);
   const [subtractZodi, setSubtractZodi] = useState(false);
-  /** Full detector by default (tile pyramid); target_crop is the offline/demo fallback. */
+  /** Start with the smaller target crop unless the URL requests a full detector. */
   const [viewMode, setViewMode] = useState<"full_frame" | "target_crop">(
-    initial.view === "target_crop" ? "target_crop" : "full_frame",
+    initial.view === "full_frame" ? "full_frame" : "target_crop",
   );
   const loadGenRef = useRef(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -221,6 +239,8 @@ export default function App() {
   const [jumpEpochId, setJumpEpochId] = useState<string | null>(null);
   const changeDebounce = useRef<number | null>(null);
   const [reportOpen, setReportOpen] = useState(false);
+  const [historyView, setHistoryView] = useState<"batches" | "reports" | null>(null);
+  const closeHistory = useCallback(() => setHistoryView(null), []);
   const [frozenReport, setFrozenReport] = useState<FrozenReportContext | null>(null);
   const [queueBanner, setQueueBanner] = useState("");
   const [pixelResult, setPixelResult] = useState<PixelInspectResult | null>(null);
@@ -399,18 +419,14 @@ export default function App() {
     return "network or archive unreachable";
   };
 
-  const loadField = async (opts: {
-    ra: number;
-    dec: number;
-    name?: string;
-    target?: string;
-    view_mode?: "full_frame" | "target_crop";
-    subtract_zodi?: boolean;
-  }) => {
+  const loadField = async (opts: FieldRequest) => {
+    batchWatch.current?.abort();
     setSelectedBatch(""); setSelectedMover(null); setMovers([]); setMoverStatus(""); setMoverBusy(false);
     const gen = ++loadGenRef.current;
     setBusy(true);
     setErr("");
+    setBatchProgress("");
+    setBatchBusy(false);
     setLoadBanner(null);
     setClickSky(null);
 
@@ -459,8 +475,17 @@ export default function App() {
       setShowGhost(false);
     }
 
+    const retry: FieldRequest = {
+      ra: useRa, dec: useDec, name: useName, target: useTarget || undefined,
+      view_mode: modeWanted, subtract_zodi: zodiWanted,
+    };
+    const failureReason = (error: unknown) =>
+      classifyLoadFailure(error instanceof Error ? error.message : String(error));
+
     try {
       let data: CutoutsResponse | null = null;
+      let preview: CutoutsResponse | null = null;
+      let fallbackReason = "";
       const tryLive = async (mode: "full_frame" | "target_crop") =>
         api.cutouts({
           ra: useRa,
@@ -490,6 +515,7 @@ export default function App() {
             subtract_zodi: false,
             note: `${demo.note ?? ""} · Cached target crop`.trim(),
           };
+          preview = data;
           setCutouts(data);
           setEpoch(0);
           if (modeWanted === "target_crop") setViewMode("target_crop");
@@ -502,7 +528,9 @@ export default function App() {
         try {
           data = await tryLive(modeWanted);
         } catch (fullErr) {
+          if (gen !== loadGenRef.current) return;
           if (modeWanted === "full_frame") {
+            fallbackReason = failureReason(fullErr);
             try {
               data = await tryLive("target_crop");
             } catch {
@@ -525,14 +553,20 @@ export default function App() {
             };
           }
         }
-        if (!data) {
-          const raw = liveErr instanceof Error ? liveErr.message : String(liveErr);
-          throw new Error(classifyLoadFailure(raw));
-        }
+        fallbackReason = failureReason(liveErr);
+        if (!data) throw liveErr;
       }
       if (gen !== loadGenRef.current) return;
       if (data.source === "cached-demo") {
-        data = { ...data, view_mode: "target_crop" };
+        // The bundled copies include float bins. Keep them when the API
+        // falls back to the same set of saved observations.
+        if (preview && data.frames.length === preview.frames.length &&
+            data.frames.every((frame, i) => frame.epoch_id === preview.frames[i].epoch_id)) {
+          data = preview;
+        } else {
+          data = { ...data, view_mode: "target_crop" };
+        }
+        fallbackReason ||= "the archive supplied only saved images for this target";
       }
       if (data.frames.length === 1) {
         data = {
@@ -546,11 +580,13 @@ export default function App() {
           note: `${data.note ? `${data.note}; ` : ""}Custom position — proper motion unknown; fixed sky, no ghost track`,
         };
       }
-      setCutouts(data);
-      setEpoch(0);
+      if (data !== preview) {
+        setCutouts(data);
+        setEpoch(0);
+      }
       setFrameMetaExtra(null);
-      setViewMode(data.view_mode === "full_frame" ? "full_frame" : "target_crop");
-      setLoadBanner(null);
+      setViewMode(modeWanted);
+      setLoadBanner(fallbackReason ? { reason: fallbackReason, retry, showingFallback: true } : null);
       refreshChangeScores({
         ra: useRa,
         dec: useDec,
@@ -587,16 +623,7 @@ export default function App() {
     } catch (e) {
       if (gen !== loadGenRef.current) return;
       // Keep previous cutouts/ghost on screen — never blank the viewer.
-      const reason = e instanceof Error ? e.message : classifyLoadFailure(String(e));
-      setLoadBanner({
-        reason,
-        retry: {
-          ra: useRa,
-          dec: useDec,
-          name: useName,
-          target: useTarget || undefined,
-        },
-      });
+      setLoadBanner({ reason: failureReason(e), retry });
       setErr("");
     } finally {
       if (gen === loadGenRef.current) setBusy(false);
@@ -611,6 +638,7 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const refresh = () => listBatches().then(({batches: saved}) => {
+      void saveBatchSnapshots(saved).catch(() => undefined);
       if (active) { setSavedBatchError(""); setBatches(saved.filter(b => b.data.frames.length && b.status !== "running").map(batchChoice).reverse()); }
     }).catch(e => { if (active) setSavedBatchError(`Saved batches unavailable: ${e.message}`); });
     void refresh();
@@ -639,19 +667,43 @@ export default function App() {
     const existing = switching ? batches.findLast(b => b.ra === ra && b.dec === dec && b.fov === fov && b.detector === detector && b.mode === mode) : undefined;
     if (existing) { void chooseBatch(existing.id); return; }
     const gen = ++loadGenRef.current;
-    setBusy(true); setErr(""); setLoadBanner(null); setBatchProgress("Queued: 0/10 images");
+    batchWatch.current?.abort();
+    const watcher = new AbortController();
+    batchWatch.current = watcher;
+    setBusy(true); setBatchBusy(true); setErr(""); setLoadBanner(null); setBatchProgress("Contacting the image archive…");
+    const showBatch = (batch: Parameters<typeof batchChoice>[0]) => {
+      const choice = batchChoice(batch);
+      setSelectedBatch(choice.id);
+      setViewMode(choice.mode);
+      setCutouts(choice.data);
+      setEpoch(0);
+      setFrameMetaExtra(null);
+      setDiffUrl(null);
+      setChangeScores(null);
+      setKeptEpochIds([]);
+      keptKeyRef.current = "";
+    };
     try {
-      const saved = await newBatch({ra, dec, fov, detector, view_mode:mode, name, target:targetId}, setBatchProgress);
+      const saved = await newBatch({ra, dec, fov, detector, view_mode:mode, name, target:targetId}, (progress) => {
+        if (gen === loadGenRef.current) setBatchProgress(progress);
+      }, (preview) => {
+        if (gen === loadGenRef.current) showBatch(preview);
+      }, watcher.signal);
       if (gen !== loadGenRef.current) return;
+      void saveBatchSnapshots([saved]).catch(() => undefined);
       const b = batchChoice(saved);
       setBatches(prev => [...prev.filter(x=>x.id!==b.id), b]);
       setSelectedMover(null); setMovers([]); setMoverStatus(""); setMoverBusy(false);
-      setSelectedBatch(b.id); setViewMode(mode); setCutouts(b.data); setEpoch(0);
+      showBatch(saved);
       setBatchProgress(saved.warnings.length ? `Completed: ${saved.image_count}/10 images. ${saved.warnings.join(" ")}` : `Completed: ${saved.image_count}/10 images`);
-      setFrameMetaExtra(null); setDiffUrl(null); setChangeScores(null); setKeptEpochIds([]); keptKeyRef.current = "";
     } catch (e) {
       if (gen === loadGenRef.current) { setBatchProgress(""); setErr(e instanceof Error ? e.message : String(e)); }
-    } finally { if (gen === loadGenRef.current) setBusy(false); }
+    } finally {
+      if (gen === loadGenRef.current) {
+        setBusy(false);
+        setBatchBusy(false);
+      }
+    }
   };
 
   // Recompute scores when metric / reference / aperture / aperture sky pos change
@@ -734,7 +786,17 @@ export default function App() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        return { ok: r.ok };
+        const receipt = r.ok ? await r.json() : null;
+        return { ok: r.ok, submission_id: receipt?.submission_id, created_at: receipt?.created_at };
+      }, async (payload, receipt) => {
+        if (!receipt.submission_id || !payload || typeof payload !== "object" ||
+            !("idempotency_key" in payload) || typeof payload.idempotency_key !== "string") {
+          throw new Error("The server did not return a report receipt.");
+        }
+        await saveReport(
+          payload as { idempotency_key: string }, receipt.submission_id,
+          receipt.created_at || new Date().toISOString(),
+        );
       });
       if (sent > 0) setQueueBanner(`Sent ${sent} queued observation(s).`);
       else setQueueBanner(`${pending.length} observation(s) still queued (backend unreachable).`);
@@ -882,10 +944,12 @@ export default function App() {
   }, [activeTrack, cutouts]);
   const timePoint = activeTrack?.is_mover ? interpolateTrack(activeTrack.points, timeYear) : null;
   const currentFrame = (blinkFrames.length ? blinkFrames : cutouts?.frames)?.[epoch];
+  const showingPrevious = Boolean(cutouts && !manifestCenterMatch(ra, dec, cutouts));
   const dataBanner = (
     <Banner
       cached={cutouts?.source === "cached-demo" && manifestCenterMatch(ra, dec, cutouts)}
       synthetic={cutouts?.frames.some((f) => f.is_synthetic)}
+      loadingBatch={batchBusy}
     />
   );
   const metadataPanel = (
@@ -931,7 +995,7 @@ export default function App() {
           )}
           <nav className="tabs" aria-label="Focus views">
             <a href="/archive.html">Archive tools</a>
-            {FOCI.map((f, i) => (
+            {FOCI.map((f) => (
               <button
                 key={f.id}
                 type="button"
@@ -943,11 +1007,15 @@ export default function App() {
                   setTab("viewer");
                   setFocus(f.id);
                   if (f.id === "brightness") setAdvancedOpen(true);
+                  if (window.matchMedia("(max-width: 900px)").matches) {
+                    requestAnimationFrame(() => {
+                      const panel = f.id === "overview" ? viewerPanel : toolsPanel;
+                      panel.current?.scrollIntoView({ block: "start" });
+                      panel.current?.focus({ preventScroll: true });
+                    });
+                  }
                 }}
               >
-                <span className="idx" aria-hidden>
-                  0{i + 1}
-                </span>
                 {f.label}
               </button>
             ))}
@@ -988,9 +1056,9 @@ export default function App() {
       {tab === "viewer" && !embed && (
         <div className="command">
           <div className="chips">
-            <span className="focus-title">{FOCI.find((f) => f.id === focus)?.label}</span>
-            <span className="eyebrow">Targets</span>
+            <span className="eyebrow">Explore a target</span>
             <TargetButtons
+              selected={targetId}
               onSelect={(t) => {
                 setCoordBox(formatCoordBox(t.ra, t.dec));
                 void loadField({ ra: t.ra, dec: t.dec, name: t.name, target: t.id });
@@ -1008,9 +1076,10 @@ export default function App() {
               {metadataPanel}
             </aside>
           )}
-          <section className={`primary ${enlarged ? "enlarged" : ""}`}>
-            {!embed && (
-              <>
+          <section ref={viewerPanel} tabIndex={-1} aria-label="Image viewer" className={`primary ${enlarged ? "enlarged" : ""}`}>
+            <div className="viewer-heading">
+              <h1>{showingPrevious ? "Previous field" : name || "Sky images"}</h1>
+              {!embed && (
                 <button
                   type="button"
                   className="btn-enlarge"
@@ -1018,21 +1087,43 @@ export default function App() {
                   title={enlarged ? "Back to layout (Esc)" : "Enlarge the image"}
                   onClick={() => setEnlarged((v) => !v)}
                 >
-                  {enlarged ? "✕ Close" : "⤢ Enlarge"}
+                  {enlarged ? "Close" : "Enlarge"}
                 </button>
-                {!checklistHidden && (
-                  <StartChecklist
-                    played={epochMoves >= 2}
-                    watched={epochMoves >= 5}
-                    reported={reportedOnce}
-                    onDismiss={() => {
-                      setChecklistHidden(true);
-                      writeJsonPref(CHECKLIST_KEY, true);
-                    }}
-                  />
-                )}
-              </>
-            )}
+              )}
+            </div>
+            <div className="row viewer-load" role="group" aria-label="Load archive images">
+              <label>
+                Image type{" "}
+                <select
+                  value={viewMode}
+                  title={viewMode === "full_frame"
+                    ? "Full frame: a wider view at native pixel detail. Loading 10 images may take around 10–15 minutes."
+                    : "Target crop: a smaller view around the target at the same pixel detail. Loading 10 images is usually faster (around 5 minutes)."}
+                  onChange={(e) => {
+                    const v = e.target.value as "full_frame" | "target_crop";
+                    setViewMode(v);
+                    void loadField({
+                      ra,
+                      dec,
+                      name,
+                      target: targetId,
+                      view_mode: v,
+                    });
+                  }}
+                  aria-label="Full frame or target crop"
+                >
+                  <option value="full_frame" title="Wider view at native detail; loading 10 images may take around 10–15 minutes.">Full frame</option>
+                  <option value="target_crop" title="Smaller view at the same pixel detail; loading 10 images is usually faster (around 5 minutes).">Target crop</option>
+                </select>
+              </label>
+              <div className="batch-controls" aria-label="Saved image batches">
+                <button type="button" disabled={batchBusy} onClick={() => void requestBatch(viewMode)}>Load 10 more images</button>
+                <label>Saved batches <select disabled={batchBusy} value={selectedBatch} onChange={e => void chooseBatch(e.target.value)}><option value="">Select a saved batch</option>{batches.map((batch, i) => <option key={batch.id} value={batch.id}>Batch {i + 1} · {batch.mode === "full_frame" ? "Full image" : "Cutout"} · {batch.data.frames.length} images</option>)}</select></label>
+                <button type="button" className="btn-history" onClick={() => setHistoryView("batches")}>Batch request history</button>
+                {batchProgress && <span className="batch-counter" role="status" aria-live="polite">{batchProgress}</span>}
+                {savedBatchError && <span className="error" role="status">{savedBatchError}</span>}
+              </div>
+            </div>
             {err && <p className="error" role="alert">{err}</p>}
             {loadBanner && (
               <div
@@ -1041,23 +1132,17 @@ export default function App() {
                 data-testid="load-fail-banner"
               >
                 <p>
-                  Couldn’t load frames for this position: <strong>{loadBanner.reason}</strong>.
-                  Previous frames (if any) stay on screen.
+                  {loadBanner.showingFallback ? "Showing fallback images. " : "Couldn’t load this position. "}
+                  <strong>{loadBanner.reason}</strong>.
+                  {!loadBanner.showingFallback && cutouts && " Showing the previous field."}
                 </p>
                 <button
                   type="button"
                   data-testid="load-fail-retry"
                   disabled={busy}
-                  onClick={() =>
-                    void loadField({
-                      ra: loadBanner.retry.ra,
-                      dec: loadBanner.retry.dec,
-                      name: loadBanner.retry.name,
-                      target: loadBanner.retry.target,
-                    })
-                  }
+                  onClick={() => void loadField(loadBanner.retry)}
                 >
-                  {busy ? "Retrying…" : "Retry"}
+                  Retry live images
                 </button>
               </div>
             )}
@@ -1289,7 +1374,7 @@ export default function App() {
               <FrameStrip frame={currentFrame} source={cutouts?.source} />
               {busy && cutouts && (
                 <span className="badge loading" role="status" data-testid="live-loading">
-                  Live data loading… (cached shown)
+                  {batchProgress ? "Preparing image batch…" : "Loading live images…"}
                 </span>
               )}
             <div className="row view-row" role="group" aria-label="Frame view mode">
@@ -1311,38 +1396,6 @@ export default function App() {
                 />{" "}
                 <span title="Zodiacal light: sunlight scattered by dust in the solar system">Remove zodiacal glow ⓘ</span>
               </label>
-              <div className="batch-controls" aria-label="Saved image batches">
-                <button type="button" disabled={busy} onClick={() => void requestBatch(viewMode)}>Request new batch of 10</button>
-                <label>Previous batches <select value={selectedBatch} onChange={e => void chooseBatch(e.target.value)}><option value="">Select a saved batch</option>{batches.map((batch, i) => <option key={batch.id} value={batch.id}>Batch {i + 1} · {batch.mode === "full_frame" ? "Full image" : "Cutout"} · {batch.data.frames.length} images</option>)}</select></label>
-                {batchProgress && <span className="batch-counter" role="status" aria-live="polite">{batchProgress}</span>}
-                {savedBatchError && <span className="error" role="status">{savedBatchError}</span>}
-              </div>
-              <label>
-                View{" "}
-                <select
-                  value={viewMode}
-                  onChange={(e) => {
-                    const v = e.target.value as "full_frame" | "target_crop";
-                    setViewMode(v);
-                    void loadField({
-                      ra,
-                      dec,
-                      name,
-                      target: targetId,
-                      view_mode: v,
-                    });
-                  }}
-                  aria-label="Full frame or target crop"
-                >
-                  <option value="full_frame">Full frame</option>
-                  <option value="target_crop">Target crop</option>
-                </select>
-              </label>
-              {cutouts?.source === "cached-demo" && (
-                <span className="badge" role="status">
-                  Cached
-                </span>
-              )}
             </div>
               {!embed && (
                 <div className="row wrap toolbar-actions" role="toolbar" aria-label="SkyFlip actions">
@@ -1560,10 +1613,24 @@ export default function App() {
                   >
                     Report an observation
                   </button>
+                  <button type="button" className="btn-history" onClick={() => setHistoryView("reports")}>
+                    Observation report history
+                  </button>
                   {!canReport && <span className="hint">Load a target to report</span>}
                 </div>
               )}
             </div>
+            {!embed && !enlarged && !checklistHidden && (
+              <StartChecklist
+                played={epochMoves >= 2}
+                watched={epochMoves >= 5}
+                reported={reportedOnce}
+                onDismiss={() => {
+                  setChecklistHidden(true);
+                  writeJsonPref(CHECKLIST_KEY, true);
+                }}
+              />
+            )}
             {!expert && !embed && cutouts && (
               <details className="provenance">
                 <summary>Show provenance</summary>
@@ -1629,7 +1696,7 @@ export default function App() {
               </div>
             )}
           </section>
-          <aside className="side right" aria-label={`${FOCI.find((f) => f.id === focus)?.label} tools`}>
+          <aside ref={toolsPanel} tabIndex={-1} className="side right" aria-label={`${FOCI.find((f) => f.id === focus)?.label} tools`}>
             {embed && metadataPanel}
             {(expert || focus === "quality") && (
               <PixelInspectorPanel
@@ -1784,6 +1851,12 @@ export default function App() {
         onClose={() => setReportOpen(false)}
         context={frozenReport}
         reducedMotion={reduced}
+      />
+      <ObservationHistory
+        open={historyView !== null}
+        view={historyView ?? "reports"}
+        onClose={closeHistory}
+        onSelectBatch={(id) => void chooseBatch(id)}
       />
     </div>
   );

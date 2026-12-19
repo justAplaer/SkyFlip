@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { apiUrl } from "../lib/api";
 import { clearDraft, loadDraft, newIdempotencyKey, saveDraft } from "../lib/observationDraft";
 import { enqueueObservation } from "../lib/observationQueue";
+import { saveReport } from "../lib/observationHistory";
 import {
   computedDirectionPa,
   defaultTanWcs,
@@ -54,6 +55,7 @@ export function ReportObservation({ open, onClose, context, reducedMotion }: Pro
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [receipt, setReceipt] = useState<{ id: string; queued?: boolean } | null>(null);
+  const [historyWarning, setHistoryWarning] = useState("");
   const [activeFrame, setActiveFrame] = useState<string | null>(null);
   const [lastClicked, setLastClicked] = useState<number | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -77,6 +79,7 @@ export function ReportObservation({ open, onClose, context, reducedMotion }: Pro
     setStep(1);
     setErr("");
     setReceipt(null);
+    setHistoryWarning("");
     setActiveFrame(base.selectedEpochIds[0] ?? null);
     setDirty(false);
   }, [open, context]);
@@ -315,6 +318,11 @@ export function ReportObservation({ open, onClose, context, reducedMotion }: Pro
         clearDraft();
         setReceipt({ id: body.submission_id });
         setDirty(false);
+        try {
+          await saveReport(payload, body.submission_id, body.created_at || new Date().toISOString());
+        } catch {
+          setHistoryWarning("Submitted, but this browser could not save a local history copy.");
+        }
       } else if (r.status >= 500 || r.status === 0) {
         throw new Error("offline");
       } else {
@@ -331,6 +339,7 @@ export function ReportObservation({ open, onClose, context, reducedMotion }: Pro
         clearDraft();
         setReceipt({ id: draft.idempotencyKey, queued: true });
         setDirty(false);
+        window.dispatchEvent(new Event("skyflip:report-history-updated"));
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e));
       }
@@ -372,6 +381,7 @@ export function ReportObservation({ open, onClose, context, reducedMotion }: Pro
             <p className="mono">
               Receipt ID: <span data-testid="receipt-id">{receipt.id}</span>
             </p>
+            {historyWarning && <p className="error" role="alert">{historyWarning}</p>}
             {receipt.queued && (
               <p className="banner-cached" role="status">
                 using offline queue

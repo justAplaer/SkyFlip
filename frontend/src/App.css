@@ -1452,6 +1452,17 @@ button.btn-blink:hover:not(:disabled) { background: #fff !important; border-colo
 }
 .under-image .row.view-row, .under-image .toolbar-actions { margin: 0; gap: 0.5rem 0.9rem; }
 .under-image .toolbar-actions { margin-left: auto; }
+.btn-history { white-space: normal; }
+.history-modal { max-width: 880px; max-height: calc(100dvh - 2rem); overflow-y: auto; }
+.history-modal section { margin-top: 1.25rem; }
+.history-modal section h3 { margin-bottom: 0.5rem; }
+.history-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
+.history-list li { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; border: 1px solid var(--line); border-radius: 8px; padding: 0.7rem; overflow-wrap: anywhere; }
+.history-list li > div { min-width: 0; display: grid; gap: 0.25rem; }
+.history-list small, .history-list span { color: var(--muted); }
+.history-list p { margin: 0.3rem 0 0; white-space: pre-wrap; }
+.history-list button { flex: none; }
+@media (max-width: 540px) { .history-list li { flex-wrap: wrap; } }
 .frame-strip-facts { display: inline-flex; align-items: center; gap: 0.75rem; font-size: 0.85rem; }
 .frame-strip-facts > span:first-child { font-family: var(--font-mono); }
 .badge.loading { color: var(--cyan); border-color: var(--cyan); }
@@ -1565,5 +1576,77 @@ button.btn-blink:hover:not(:disabled) { background: #fff !important; border-colo
   .speed-headline { font-size: 1.05rem; }
   .tm-tick-label { font-size: 0.55rem; }
   .app { padding-left: 0.75rem; padding-right: 0.75rem; }
+}
+
+
+.viewer-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.6rem;
+}
+.viewer-heading h1 {
+  margin: 0;
+  font: 700 clamp(1.25rem, 2.5vw, 1.8rem)/1.2 var(--font-display);
+  overflow-wrap: anywhere;
+}
+.viewer-heading .btn-enlarge { flex: none; }
+.targets button[aria-pressed="true"] {
+  color: var(--cyan);
+  border-color: var(--cyan);
+}
+.under-image { display: grid; gap: 0.55rem; }
+.under-image .toolbar-actions { margin-left: 0; }
+.viewer-load { margin-bottom: 0.55rem; gap: 0.5rem 0.75rem; }
+.viewer-load .batch-controls, .viewer-load label, .viewer-load select { min-width: 0; max-width: 100%; }
+.viewer-load .batch-controls label { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.viewer-load .batch-counter { overflow-wrap: anywhere; }
+.chips .banner { margin-left: 0; }
+
+@media (max-width: 1120px) {
+  .hero { grid-template-columns: auto minmax(0, 1fr); gap: 0.6rem 1rem; }
+  .hero .tabs { grid-column: 1 / -1; justify-content: flex-start; }
+  .hero .search input { min-width: 0; }
+  .hero .search .error { position: static; margin: 0.35rem 0 0; }
+}
+
+@media (max-width: 900px) {
+  .app { --stage: min(100vw, 36rem); height: auto; min-height: 100dvh; overflow: visible; }
+  .layout, .layout.two-col { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+  .layout > .side, .layout > .primary { min-width: 0; overflow: visible; padding-right: 0; }
+  .layout > .primary { order: -1; }
+  .layout > .side.left { order: 1; }
+  .layout > .primary.enlarged { padding: 0.75rem; }
+  .primary.enlarged .blink canvas:not(.blink-minimap),
+  .primary.enlarged .full-frame-stage .blink-canvas-wrap > canvas:not(.ff-overlay) {
+    width: min(var(--stage), 100%) !important;
+  }
+  .tabs button, .targets button, .search button, .blink-controls button,
+  .btn-enlarge, .viewer-load button, .viewer-load select, .under-image button { min-height: 44px; }
+  .hero .tabs, .chips .targets {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    padding: 2px 2px 0.3rem;
+  }
+  .hero .tabs > *, .chips .targets > * { flex: none; }
+  .chips { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
+  .chips .banner { margin: 0; }
+  .full-frame-stage .blink-canvas-wrap, .blink-main { max-width: 100%; min-width: 0; }
+  .blink-controls .visit-slider { flex-basis: 100%; }
+  .under-image .view-row > label, .batch-controls > label { min-width: 0; max-width: 100%; }
+}
+
+@media (max-width: 540px) {
+  .app { padding: 0.65rem 0.75rem; }
+  .hero { grid-template-columns: minmax(0, 1fr); }
+  .brand { font-size: 1.65rem; }
+  .search input { min-height: 44px; }
+  .blink { padding: 0.5rem; }
+  .blink-stage.split .blink-main, .blink-stage.split .blink-split { flex-basis: 100%; }
+  .banner-load-fail p { min-width: 0; flex-basis: 100%; }
+  .start-checklist { display: grid; gap: 0.4rem; }
+  .start-checklist .dismiss { margin-left: 0; }
 }
 
