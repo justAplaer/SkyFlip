@@ -989,7 +989,7 @@ export default function App() {
       </div>}
       {!embed && (
         <header className="hero">
-          <div className="brand-lockup">
+          <button type="button" className="brand-lockup" onClick={() => setWelcome(true)} aria-label="Return to SkyFlip welcome page" title="Return to welcome page">
             <img className="brand-icon" src="/skyflip-icon-64.png" alt="" />
             <div>
             <p className="brand">
@@ -999,7 +999,7 @@ export default function App() {
               The blink comparator that found <em>Pluto</em>, rebuilt for SPHEREx — with the evidence shown.
             </p>
             </div>
-          </div>
+          </button>
           {tab === "viewer" && (
             <SearchBar
               value={coordBox}

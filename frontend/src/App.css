@@ -1372,7 +1372,8 @@ html, body, #root { font-family: var(--font-body); font-weight: 400; }
 .brand { font-family: var(--font-display); font-weight: 800; letter-spacing: -0.03em; }
 .brand em, .tag em { font-family: inherit; font-style: normal; font-weight: inherit; }
 .brand em { color: var(--cyan); }
-.brand-lockup { display: flex; align-items: center; gap: 0.65rem; min-width: 0; }
+.brand-lockup { display: flex; align-items: center; gap: 0.65rem; min-width: 0; padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
+.brand-lockup:focus-visible { outline: 2px solid var(--cyan); outline-offset: 5px; border-radius: 4px; }
 .brand-lockup > div { min-width: 0; }
 .brand-icon { display: block; width: 2.9rem; height: 2.9rem; flex: none; object-fit: contain; }
 .welcome-logo { display: inline-flex; align-items: center; gap: 0.5rem; }
