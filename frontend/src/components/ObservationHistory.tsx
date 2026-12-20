@@ -121,7 +121,7 @@ export function ObservationHistory({ open, onClose, view, onSelectBatch, onRecre
         </header>
         <p className="hint">{view === "reports"
           ? "Reports from this browser are stored on this device. They do not sync to an account or another device."
-          : "This browser remembers which archive images were requested, but does not save the image files themselves. Those files stay in the server's temporary cache and may disappear after a restart. Request again starts a new download with the same target settings; the images may differ."}</p>
+          : "This browser remembers which archive images were requested, but does not save the image files themselves. Those files stay in the server's temporary cache and may disappear after a restart. Request batch again starts a new download with the same target settings; the images may differ."}</p>
 
         {view === "batches" && <section aria-label="Requested image batches">
           <h3>Requested image batches</h3>
@@ -137,7 +137,7 @@ export function ObservationHistory({ open, onClose, view, onSelectBatch, onRecre
                 <div><strong>{batch.request.name || batch.request.target || `${batch.request.ra.toFixed(3)}, ${batch.request.dec.toFixed(3)}`}</strong>
                   <span>{batch.request.view_mode === "full_frame" ? "Full frame" : "Target crop"} · {batch.image_count}/10 images · {batch.status}</span>
                   <small>{readableDate(batch.created_at)} · D{batch.request.detector}</small>
-                  {missing && <small className="error">Images no longer available on this server. Request again starts a new batch for this target.</small>}
+                  {missing && <small className="error">Images no longer available on this server. Request batch again starts a new batch for this target.</small>}
                 </div>
                 {available && batch.data.frames.length > 0 && <button type="button" onClick={() => {
                   onSelectBatch?.(batch.batch_id);
@@ -146,7 +146,7 @@ export function ObservationHistory({ open, onClose, view, onSelectBatch, onRecre
                 {missing && <button type="button" onClick={() => {
                   onRecreateBatch?.(batch.request);
                   onClose();
-                }}>Request again</button>}
+                }}>Request batch again</button>}
               </li>
             );
           })}

@@ -43,7 +43,7 @@ describe("history views", () => {
     expect(screen.getAllByRole("button", { name: "Open batch" })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Open batch" }));
     await waitFor(() => expect(selectBatch).toHaveBeenCalledWith("batch-1"));
-    fireEvent.click(screen.getByRole("button", { name: "Request again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Request batch again" }));
     expect(recreateBatch).toHaveBeenCalledWith(expect.objectContaining({ name: "Barnard's Star", view_mode: "full_frame" }));
     expect(close).toHaveBeenCalled();
     unmount();
