@@ -1602,6 +1602,7 @@ button.btn-blink:hover:not(:disabled) { background: #fff !important; border-colo
 .viewer-load .batch-controls, .viewer-load label, .viewer-load select { min-width: 0; max-width: 100%; }
 .viewer-load .batch-controls label { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
 .viewer-load .batch-counter { overflow-wrap: anywhere; }
+.batch-storage-note { margin: 0.15rem 0 0.65rem; font-size: 0.8rem; line-height: 1.4; }
 .chips .banner { margin-left: 0; }
 
 @media (max-width: 1120px) {

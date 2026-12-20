@@ -37,6 +37,7 @@ describe("history views", () => {
     const close = vi.fn();
     const { unmount } = render(<ObservationHistory open view="batches" onClose={close} onSelectBatch={selectBatch} onRecreateBatch={recreateBatch} />);
     expect(await screen.findByText("WISE 0855")).toBeTruthy();
+    expect(screen.getByText(/does not save the image files themselves/)).toBeTruthy();
     expect(await screen.findByText("Barnard's Star")).toBeTruthy();
     expect(await screen.findByText(/Images no longer available on this server/)).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "Open batch" })).toHaveLength(1);

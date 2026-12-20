@@ -1136,6 +1136,7 @@ export default function App() {
                 {savedBatchError && <span className="error" role="status">{savedBatchError}</span>}
               </div>
             </div>
+            <p className="hint batch-storage-note">Batch history remembers which archive images were requested, but does not save the image files in your browser. Server copies may disappear after a restart.</p>
             {err && <p className="error" role="alert">{err}</p>}
             {loadBanner && (
               <div
