@@ -983,19 +983,22 @@ export default function App() {
     <div className={`app ${embed ? "embed" : ""}`}>
       {welcome && !embed && <div className="welcome-screen" role="region" aria-label="Welcome to SkyFlip">
         <div className="welcome-art" aria-hidden="true" />
-        <header className="welcome-nav"><span className="welcome-logo">Sky<span>Flip</span></span><span className="welcome-label">A WINDOW INTO A CHANGING SKY</span></header>
+        <header className="welcome-nav"><span className="welcome-logo"><img className="welcome-mark" src="/skyflip-icon-64.png" alt="" />Sky<span>Flip</span></span><span className="welcome-label">A WINDOW INTO A CHANGING SKY</span></header>
         <main className="welcome-content"><p className="welcome-eyebrow"><span /> EXPLORE SPHEREx DATA</p><h1>The sky is<br /><em>never still.</em></h1><p className="welcome-intro">Explore real observations from NASA’s SPHEREx mission. Compare images across time and look for objects that move or change.</p><button type="button" className="welcome-cta" onClick={() => setWelcome(false)}>Start exploring <span aria-hidden="true">↗</span></button><p className="welcome-note">No astronomy experience needed. Observations are candidates for review.</p></main>
         <footer className="welcome-footer"><div><strong>01</strong><span>Choose a sky region</span></div><div><strong>02</strong><span>Compare observations</span></div><div><strong>03</strong><span>Share what you find</span></div><a href="https://science.nasa.gov/photojournal/spherex-in-orbit-artists-concept/" target="_blank" rel="noreferrer">SPHEREx artist’s concept · NASA/JPL-Caltech ↗</a></footer>
       </div>}
       {!embed && (
         <header className="hero">
-          <div>
+          <div className="brand-lockup">
+            <img className="brand-icon" src="/skyflip-icon-64.png" alt="" />
+            <div>
             <p className="brand">
               Sky<em>Flip</em>
             </p>
             <p className="tag">
               The blink comparator that found <em>Pluto</em>, rebuilt for SPHEREx — with the evidence shown.
             </p>
+            </div>
           </div>
           {tab === "viewer" && (
             <SearchBar
