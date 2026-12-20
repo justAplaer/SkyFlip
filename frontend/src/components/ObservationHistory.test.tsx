@@ -10,7 +10,11 @@ vi.mock("../lib/batches", () => ({
   }] })),
 }));
 vi.mock("../lib/batchHistory", () => ({
-  listBatchSnapshots: vi.fn(async () => []),
+  listBatchSnapshots: vi.fn(async () => [{
+    batch_id: "old-batch", created_at: "2026-12-18T15:00:00Z", status: "ready",
+    image_count: 10, request: { name: "Barnard's Star", target: "barnards_star", ra: 269, dec: 4, fov: 0.2, view_mode: "full_frame", detector: 1 },
+    data: { frames: [{ epoch_id: "old-frame" }] },
+  }]),
   saveBatchSnapshots: vi.fn(async () => undefined),
 }));
 vi.mock("../lib/observationHistory", () => ({
@@ -29,12 +33,17 @@ vi.mock("../lib/observationQueue", () => ({
 describe("history views", () => {
   it("shows saved batches separately from reports", async () => {
     const selectBatch = vi.fn();
+    const recreateBatch = vi.fn();
     const close = vi.fn();
-    const { unmount } = render(<ObservationHistory open view="batches" onClose={close} onSelectBatch={selectBatch} />);
+    const { unmount } = render(<ObservationHistory open view="batches" onClose={close} onSelectBatch={selectBatch} onRecreateBatch={recreateBatch} />);
     expect(await screen.findByText("WISE 0855")).toBeTruthy();
-    expect(screen.queryByText("Barnard's Star")).toBeNull();
+    expect(await screen.findByText("Barnard's Star")).toBeTruthy();
+    expect(await screen.findByText(/Images no longer available on this server/)).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Open batch" })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Open batch" }));
     await waitFor(() => expect(selectBatch).toHaveBeenCalledWith("batch-1"));
+    fireEvent.click(screen.getByRole("button", { name: "Request again" }));
+    expect(recreateBatch).toHaveBeenCalledWith(expect.objectContaining({ name: "Barnard's Star", view_mode: "full_frame" }));
     expect(close).toHaveBeenCalled();
     unmount();
   });

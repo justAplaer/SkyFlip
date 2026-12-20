@@ -3,7 +3,7 @@ import { TimeMachinePanel } from "./components/TimeMachinePanel";
 import { SpeedCard } from "./components/SpeedCard";
 import { clampYear, dateToDecimalYear, interpolateTrack } from "./lib/timeMachineMath";
 import type { TimeTrackResponse, MotionSpeedInfo } from "./types";
-import { listBatches, getBatch, newBatch, batchChoice, type BatchChoice } from "./lib/batches";
+import { listBatches, getBatch, newBatch, batchChoice, type BatchChoice, type SavedBatch } from "./lib/batches";
 import { saveBatchSnapshots } from "./lib/batchHistory";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AladinOverlay } from "./components/AladinOverlay";
@@ -663,13 +663,25 @@ export default function App() {
     finally { if (gen === loadGenRef.current) setBusy(false); }
   };
 
-  const requestBatch = async (mode: "full_frame" | "target_crop", switching = false) => {
+  const requestBatch = async (
+    mode: "full_frame" | "target_crop",
+    switching = false,
+    historicalRequest?: SavedBatch["request"],
+  ) => {
     const existing = switching ? batches.findLast(b => b.ra === ra && b.dec === dec && b.fov === fov && b.detector === detector && b.mode === mode) : undefined;
     if (existing) { void chooseBatch(existing.id); return; }
     const gen = ++loadGenRef.current;
     batchWatch.current?.abort();
     const watcher = new AbortController();
     batchWatch.current = watcher;
+    if (historicalRequest) {
+      setRa(historicalRequest.ra); setDec(historicalRequest.dec);
+      setCRa(historicalRequest.ra); setCDec(historicalRequest.dec);
+      setCoordBox(formatCoordBox(historicalRequest.ra, historicalRequest.dec));
+      setFov(historicalRequest.fov); setDetector(historicalRequest.detector);
+      setName(historicalRequest.name); setTargetId(historicalRequest.target);
+      setViewMode(historicalRequest.view_mode);
+    }
     setBusy(true); setBatchBusy(true); setErr(""); setLoadBanner(null); setBatchProgress("Contacting the image archive…");
     const showBatch = (batch: Parameters<typeof batchChoice>[0]) => {
       const choice = batchChoice(batch);
@@ -684,7 +696,7 @@ export default function App() {
       keptKeyRef.current = "";
     };
     try {
-      const saved = await newBatch({ra, dec, fov, detector, view_mode:mode, name, target:targetId}, (progress) => {
+      const saved = await newBatch(historicalRequest ?? {ra, dec, fov, detector, view_mode:mode, name, target:targetId}, (progress) => {
         if (gen === loadGenRef.current) setBatchProgress(progress);
       }, (preview) => {
         if (gen === loadGenRef.current) showBatch(preview);
@@ -1857,6 +1869,7 @@ export default function App() {
         view={historyView ?? "reports"}
         onClose={closeHistory}
         onSelectBatch={(id) => void chooseBatch(id)}
+        onRecreateBatch={(request) => void requestBatch(request.view_mode, false, request)}
       />
     </div>
   );

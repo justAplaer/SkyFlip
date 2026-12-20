@@ -34,10 +34,12 @@ interface Props {
   onClose: () => void;
   view: "batches" | "reports";
   onSelectBatch?: (id: string) => void;
+  onRecreateBatch?: (request: SavedBatch["request"]) => void;
 }
 
-export function ObservationHistory({ open, onClose, view, onSelectBatch }: Props) {
+export function ObservationHistory({ open, onClose, view, onSelectBatch, onRecreateBatch }: Props) {
   const [batches, setBatches] = useState<SavedBatch[]>([]);
+  const [serverBatchIds, setServerBatchIds] = useState<Set<string> | null>(null);
   const [reports, setReports] = useState<LocalReport[]>([]);
   const [queued, setQueued] = useState<QueuedObservation[]>([]);
   const [batchError, setBatchError] = useState("");
@@ -68,6 +70,8 @@ export function ObservationHistory({ open, onClose, view, onSelectBatch }: Props
     if (!open || view !== "batches") return;
     let active = true;
     setLoading(true);
+    setServerBatchIds(null);
+    setBatchError("");
     void listBatchSnapshots().then((saved) => {
       if (active) setBatches((current) => [...new Map(
         [...saved, ...current].map((batch) => [batch.batch_id, batch]),
@@ -84,6 +88,7 @@ export function ObservationHistory({ open, onClose, view, onSelectBatch }: Props
         }
         await saveBatchSnapshots(all).catch(() => undefined);
         if (active) {
+          setServerBatchIds(new Set(all.map((batch) => batch.batch_id)));
           setBatches((current) => [...new Map(
             [...current, ...all].map((batch) => [batch.batch_id, batch]),
           ).values()].sort((a, b) => b.created_at.localeCompare(a.created_at)));
@@ -124,18 +129,27 @@ export function ObservationHistory({ open, onClose, view, onSelectBatch }: Props
           {batchError && <p className="error" role="alert">{batchError}</p>}
           {!loading && !batchError && !batches.length && <p>No batches saved yet.</p>}
           <ul className="history-list">
-            {batches.map((batch) => (
+          {batches.map((batch) => {
+            const available = serverBatchIds?.has(batch.batch_id) ?? false;
+            const missing = serverBatchIds !== null && !available;
+            return (
               <li key={batch.batch_id}>
                 <div><strong>{batch.request.name || batch.request.target || `${batch.request.ra.toFixed(3)}, ${batch.request.dec.toFixed(3)}`}</strong>
                   <span>{batch.request.view_mode === "full_frame" ? "Full frame" : "Target crop"} · {batch.image_count}/10 images · {batch.status}</span>
                   <small>{readableDate(batch.created_at)} · D{batch.request.detector}</small>
+                  {missing && <small className="error">Images no longer available on this server. Request them again to rebuild this batch.</small>}
                 </div>
-                {batch.data.frames.length > 0 && !batchError && <button type="button" onClick={() => {
+                {available && batch.data.frames.length > 0 && <button type="button" onClick={() => {
                   onSelectBatch?.(batch.batch_id);
                   onClose();
                 }}>Open batch</button>}
+                {missing && <button type="button" onClick={() => {
+                  onRecreateBatch?.(batch.request);
+                  onClose();
+                }}>Request again</button>}
               </li>
-            ))}
+            );
+          })}
           </ul>
         </section>}
 

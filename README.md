@@ -74,6 +74,8 @@ Full images require access to the live archive. If the archive is unavailable, t
 
 Use **Batch request history** beside Saved batches to review and reopen requested image batches. Use **Observation report history** beside Report an observation to review reports submitted from this browser, including reports queued while offline. The local backend stores batch records in `.cache/observations.sqlite3` and image files under `.cache`; keep that directory if you want to reopen the images. The browser keeps a batch index and full copies of reports in IndexedDB. Clearing browser site data removes those browser copies. SkyFlip does not currently have user accounts or cross-device report sync, so reports made before browser history was added cannot be identified as yours from the admin-only database.
 
+On Render, the backend uses `SKYFLIP_CACHE_DIR=/data/cache`. Mount a persistent disk at `/data` on the backend service to keep SQLite batch records and cached images across redeploys or restarts. Without a persistent disk, Render's temporary filesystem can erase them; browser history then marks those batches unavailable and offers **Request again**, which downloads the images anew. A browser index alone cannot restore image bytes lost from the server.
+
 ### Troubleshooting
 
 - **`py` is not recognized:** Reinstall Python and enable the Python launcher, or use the full path to your Python executable to create the virtual environment.
